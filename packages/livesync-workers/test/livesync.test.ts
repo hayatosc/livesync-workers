@@ -1210,6 +1210,7 @@ describe("LiveSync change waiting", () => {
       { seq: 1, id: "a" },
       { seq: 2, id: "b" },
     ]);
+    expect(JSON.parse(lines.at(-1)!)).toMatchObject({ last_seq: 2, pending: 1 });
     expect(changesCalls).toBe(2);
     expect(limits[1]).toBe("1");
     expect(fakeSocket.close).toHaveBeenCalledTimes(1);

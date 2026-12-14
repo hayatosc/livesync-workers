@@ -24,6 +24,8 @@ describe("metadata selectors", () => {
 describe("vault paths", () => {
   it("sees the hidden-file alias of a reserved path and ignores external files", () => {
     expect(isReservedPath("i:.kuro/MEMORY.md", [".kuro"])).toBe(true);
+    expect(isReservedPath("i:.private/secret.md", ["i:.private"])).toBe(true);
+    expect(isReservedPath(".private/secret.md", ["i:.private"])).toBe(true);
     expect(isExternalFilePath("file:/tmp/a.md")).toBe(true);
     expect(isExternalFilePath("i:file:/tmp/a.md")).toBe(true);
     expect(isIndexableMarkdownPath("file:/tmp/a.md", { reservedPaths: [], excludedFolders: [], timeZone: "UTC" })).toBe(

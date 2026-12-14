@@ -1225,7 +1225,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     const content = typeof body.content === "string" ? body.content : null;
     const expectedBaseHash = typeof body.expectedBaseHash === "string" ? body.expectedBaseHash : "";
     const binary = body.op === "writeAttachment";
-    if ((!binary && !path.endsWith(".md")) || !isSafeVaultPath(path) || content == null) {
+    if ((!binary && !path.endsWith(".md")) || isExternalFilePath(path) || !isSafeVaultPath(path) || content == null) {
       return json({ error: "Invalid Markdown note path" }, { status: 400 });
     }
     if (this.journal() && !expectedBaseHash) return json({ error: "EXPECTED_HASH_REQUIRED" }, { status: 400 });
@@ -1695,6 +1695,15 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
       const raw = this.rawWinningRow(backlog.doc_id!);
       touchedPaths.set(backlog.path, raw && !raw.deleted ? raw : null);
     }
+    // External paths indexed before they were excluded. Drop a bounded slice each
+    // alarm instead of rebuilding the whole index.
+    for (const row of this.rows<{ path: string }>(
+      `SELECT path FROM index_state
+       WHERE path LIKE 'file:%' OR path LIKE 'i:file:%'
+       ORDER BY path LIMIT 16`,
+    )) {
+      if (!touchedPaths.has(row.path)) touchedPaths.set(row.path, null);
+    }
     // Resume a chunk sweep ahead of newly arriving changes. Its durable cursor
     // advances only over attempted paths, so a time-budget deferral neither
     // consumes a retry nor strands a note already at the retry limit.
@@ -2119,6 +2128,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     const seen = new Set<string>();
     for (const candidate of candidates) {
       if (hits.length >= limit) break;
+      if (isExternalFilePath(candidate.path)) continue;
       const hash = typeof candidate.hash === "string" ? candidate.hash : null;
       if (seen.has(candidate.path) || !this.builtInFullText.ftsDocIsLive(candidate.path, hash)) continue;
       const docId = this.first<{ doc_id: string | null }>(

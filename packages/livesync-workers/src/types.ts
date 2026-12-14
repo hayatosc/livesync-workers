@@ -242,13 +242,14 @@ export function isExternalFilePath(path: string): boolean {
 /** Most paths one `readNotes` round trip to the vault object serves. */
 export const READ_NOTES_BATCH_SIZE = 50;
 
+function withoutInternalPrefix(path: string): string {
+  return isInternalFilePath(path) ? path.slice(INTERNAL_FILE_PREFIX.length) : path;
+}
+
 export function isReservedPath(path: string, reservedPaths: string[]): boolean {
-  const normalized = (isInternalFilePath(path) ? path.slice(INTERNAL_FILE_PREFIX.length) : path).replace(
-    /^\/+|\/+$/g,
-    "",
-  );
+  const normalized = withoutInternalPrefix(path).replace(/^\/+|\/+$/g, "");
   return reservedPaths.some((reserved) => {
-    const base = reserved.replace(/^\/+|\/+$/g, "");
+    const base = withoutInternalPrefix(reserved).replace(/^\/+|\/+$/g, "");
     return base !== "" && (normalized === base || normalized.startsWith(`${base}/`));
   });
 }
