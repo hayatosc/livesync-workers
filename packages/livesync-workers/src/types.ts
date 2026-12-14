@@ -73,8 +73,10 @@ export type FullTextSearchHit = {
   snippets: Array<{ before: string; match: string; after: string }>;
 };
 
-/** Writes may be staged. Always await `close` to publish the pass; on failure,
- * retry every attempted path with a fresh writer, including deletions. */
+/** Writes may be staged. Always await `close` to publish the pass. A checkpointed
+ * pass is safe to retry: already published pages stay put, and `close` either
+ * finishes or asks the caller to resume. A hard failure retries every attempted
+ * path, including deletions. */
 export interface FullTextIndexWriter {
   upsert(note: FullTextNote): Promise<void>;
   delete(path: string): Promise<void>;
@@ -121,6 +123,17 @@ export interface FullTextIndex {
   ): ReturnType<FullTextIndex["search"]>;
   /** Drop everything indexed for the vault (the vault is being deleted). */
   deleteVault(ref: VaultRef): Promise<void>;
+  /** One bounded pass of unreferenced-index cleanup. Repeat until `done`. */
+  collectGarbageStep?(
+    ref: VaultRef,
+    options?: { execute?: boolean; graceMs?: number; maxOps?: number },
+  ): Promise<{
+    done: boolean;
+    phase: string;
+    keys: string[];
+    deleted: number;
+    scanned: number;
+  }>;
 }
 
 /** Text embedding provider for semantic search. */

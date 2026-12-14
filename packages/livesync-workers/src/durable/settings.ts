@@ -8,6 +8,8 @@ export const INDEX_BATCH_SIZE = 32;
 export const INDEX_ALARM_DELAY_MS = 1_500;
 export const INDEX_RETRY_DELAY_MS = 30_000;
 export const INDEX_MAX_ATTEMPTS = 20;
+// Publication checkpoints that do not change the manifest. Back off, then stop.
+export const INDEX_PUBLICATION_MAX_STALLS = 8;
 // Newest segment the built-in full-text index wrote (shown as fts.generation).
 export const FTS_GENERATION_META_KEY = "fts_generation";
 // Layout of the built-in index this code writes: "2" = per-note segments,

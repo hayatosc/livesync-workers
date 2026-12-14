@@ -9,7 +9,16 @@ import {
   type FieldName,
   type IndexedNote,
 } from "./segmenter-analysis.js";
-import { PostingTree, POSTING_PAGE_ROWS, type TreeRef, type Entry } from "./posting-tree.js";
+import {
+  PostingTree,
+  POSTING_PAGE_ROWS,
+  putIfAbsent,
+  immutableKey,
+  DEFAULT_TREE_LIMITS,
+  type TreeRef,
+  type Entry,
+  type TreeApplyLimits,
+} from "./posting-tree.js";
 type Positions = Field["postings"][string];
 type DocumentState = { hash: string; r2: string; lengths: number[]; terms: string[]; updatedAt: number };
 type Posting = Omit<DocumentState, "terms"> & { path: string; positions: Partial<Record<FieldName, Positions>> };
@@ -40,6 +49,34 @@ type Candidate = {
 };
 const fields = Object.keys(weights) as FieldName[];
 const encode = new TextEncoder();
+const DELTA_DOCS = 32;
+const DELTA_POSTINGS = 64;
+const DELTA_BYTES = 256 * 1024;
+
+/** The manifest is durable, but this invocation's subrequest budget is spent. Resume on the next alarm. */
+export class IndexContinue extends Error {
+  override readonly name = "IndexContinue";
+  constructor(
+    readonly cursor: string,
+    readonly remainingDocuments: number,
+    readonly remainingPostings: number,
+  ) {
+    super(`Full-text index checkpoint; ${remainingDocuments} documents and ${remainingPostings} postings remain`);
+  }
+}
+
+export function isIndexContinue(error: unknown): error is IndexContinue {
+  return error instanceof IndexContinue || (error instanceof Error && error.name === "IndexContinue");
+}
+
+export type IndexGcStep = {
+  done: boolean;
+  phase: "mark" | "fold" | "sweep" | "cleanup" | "done";
+  /** Unreferenced keys seen in this step (capped). */
+  keys: string[];
+  deleted: number;
+  scanned: number;
+};
 const compare = (a: Pick<Candidate, "score" | "path">, b: Pick<Candidate, "score" | "path">) =>
   b.score - a.score || a.path.localeCompare(b.path);
 const empty = (): Manifest => ({
@@ -57,6 +94,7 @@ export class SharedSegmenterIndex implements FullTextIndex {
   constructor(
     private readonly bucket: R2Bucket,
     private readonly legacy: (prefix: string, query: string, limit: number) => ReturnType<FullTextIndex["search"]>,
+    private readonly limits: TreeApplyLimits = DEFAULT_TREE_LIMITS,
   ) {}
   private prefix(ref: VaultRef) {
     return `search/${SEGMENTER_ANALYZER}/${encodeURIComponent(ref.tenantId)}/${encodeURIComponent(ref.vaultId ?? ref.databaseName)}/`;
@@ -135,41 +173,76 @@ export class SharedSegmenterIndex implements FullTextIndex {
     let pendingBytes = 0;
     let failure: unknown;
     let closed = false;
+    // One invocation's R2 budget, shared by every flush. The next alarm resumes from the manifest.
+    let pagesLeft = this.limits.maxPages;
+    let opsLeft = this.limits.maxOps;
+    const deltaOf = (docs: Map<string, DocumentState | null>, posts: Map<string, Posting | null>) => ({
+      documents: [...docs].map(([entryKey, value]) => ({ key: entryKey, value })),
+      postings: [...posts].map(([entryKey, value]) => ({ key: entryKey, value })),
+    });
+    const needsSpill = (docs: Map<string, DocumentState | null>, posts: Map<string, Posting | null>) => {
+      if (docs.size >= DELTA_DOCS || posts.size > DELTA_POSTINGS) return true;
+      if (!docs.size && !posts.size) return false;
+      return encode.encode(JSON.stringify(deltaOf(docs, posts))).byteLength > DELTA_BYTES;
+    };
+    const checkpointCursor = () => {
+      const docs = manifest.delta?.documents.length ?? 0;
+      const posts = manifest.delta?.postings.length ?? 0;
+      return `${manifest.documents?.r2 ?? ""}|${manifest.postings?.r2 ?? ""}|${docs}|${posts}`;
+    };
     const flush = async () => {
       if (failure) throw failure;
-      if (!documentChanges.size) return;
-      try {
-        const mergedDocuments = new Map((manifest.delta?.documents ?? []).map((entry) => [entry.key, entry.value]));
-        const mergedPostings = new Map((manifest.delta?.postings ?? []).map((entry) => [entry.key, entry.value]));
-        for (const [key, value] of documentChanges) mergedDocuments.set(key, value);
-        for (const [key, value] of postingChanges) mergedPostings.set(key, value);
-        const delta = {
-          documents: [...mergedDocuments].map(([key, value]) => ({ key, value })),
-          postings: [...mergedPostings].map(([key, value]) => ({ key, value })),
-        };
-        let next: Manifest = { ...manifest, delta };
-        // Tiny saves update only the bounded manifest delta; merge into shared pages
-        // after32 distinct paths or256 KiB instead of rewriting the tree per note.
-        if (mergedDocuments.size >= 32 || encode.encode(JSON.stringify(delta)).byteLength > 256 * 1024) {
-          const settled = await Promise.allSettled([
-            documents.apply(manifest.documents, mergedDocuments),
-            postings.apply(manifest.postings, mergedPostings),
-          ]);
-          for (const value of settled) if (value.status === "rejected") throw value.reason;
-          next = {
-            ...manifest,
-            documents: (settled[0] as PromiseFulfilledResult<TreeRef | null>).value,
-            postings: (settled[1] as PromiseFulfilledResult<TreeRef | null>).value,
-            delta: { documents: [], postings: [] },
-          };
-        }
+      const documentsMap = new Map((manifest.delta?.documents ?? []).map((entry) => [entry.key, entry.value]));
+      const postingsMap = new Map((manifest.delta?.postings ?? []).map((entry) => [entry.key, entry.value]));
+      for (const [entryKey, value] of documentChanges) documentsMap.set(entryKey, value);
+      for (const [entryKey, value] of postingChanges) postingsMap.set(entryKey, value);
+      if (!documentChanges.size && !postingChanges.size && !needsSpill(documentsMap, postingsMap)) return;
+      documentChanges = new Map();
+      postingChanges = new Map();
+      pendingBytes = 0;
+      const publishMaps = async () => {
+        const next: Manifest = { ...manifest, delta: deltaOf(documentsMap, postingsMap) };
         etag = await this.publish(key, next, etag);
         manifest = next;
-        documentChanges = new Map();
-        postingChanges = new Map();
-        pendingBytes = 0;
+      };
+      const continued = () => new IndexContinue(checkpointCursor(), documentsMap.size, postingsMap.size);
+      try {
+        for (let round = 0; round < 64; round++) {
+          if (!needsSpill(documentsMap, postingsMap)) {
+            await publishMaps();
+            return;
+          }
+          if (pagesLeft < 1 || opsLeft < 8) {
+            await publishMaps();
+            throw continued();
+          }
+          const before = documentsMap.size + postingsMap.size;
+          const posted = await postings.applyBounded(manifest.postings, postingsMap, {
+            maxPages: pagesLeft,
+            maxOps: opsLeft,
+          });
+          pagesLeft -= posted.wrote;
+          opsLeft -= posted.read + posted.wrote;
+          const documented = await documents.applyBounded(manifest.documents, documentsMap, {
+            maxPages: Math.max(1, pagesLeft),
+            maxOps: Math.max(8, opsLeft),
+          });
+          pagesLeft -= documented.wrote;
+          opsLeft -= documented.read + documented.wrote;
+          manifest = { ...manifest, documents: documented.root, postings: posted.root };
+          documentsMap.clear();
+          for (const entry of documented.pending) documentsMap.set(entry.key, entry.value);
+          postingsMap.clear();
+          for (const entry of posted.pending) postingsMap.set(entry.key, entry.value);
+          await publishMaps();
+          const after = documentsMap.size + postingsMap.size;
+          if (after >= before && posted.wrote === 0 && documented.wrote === 0) throw continued();
+          if ((pagesLeft < 1 || opsLeft < 8) && needsSpill(documentsMap, postingsMap)) throw continued();
+        }
+        await publishMaps();
+        if (needsSpill(documentsMap, postingsMap)) throw continued();
       } catch (error) {
-        failure = error;
+        if (!isIndexContinue(error)) failure = error;
         throw error;
       }
     };
@@ -201,16 +274,23 @@ export class SharedSegmenterIndex implements FullTextIndex {
         if (pendingBytes && pendingBytes + size > 1024 * 1024) {
           await flush();
           old = await previous(note.path);
+          if (old?.hash === note.contentHash) return;
         }
-        const r2 = `${prefix}notes/${crypto.randomUUID()}.json`;
+        if (opsLeft < 8) {
+          await flush();
+          if (opsLeft < 8) throw new IndexContinue(checkpointCursor(), documentChanges.size, postingChanges.size);
+        }
         const stored = {
           path: note.path,
           fields: Object.fromEntries(
             fields.map((name) => [name, { text: indexed.fields[name].text, length: indexed.fields[name].length }]),
           ),
         };
+        const body = JSON.stringify(stored);
+        const r2 = await immutableKey(`${prefix}notes/`, body);
         try {
-          await this.bucket.put(r2, JSON.stringify(stored), { onlyIf: { etagDoesNotMatch: "*" } });
+          opsLeft -= 1;
+          await putIfAbsent(this.bucket, r2, body);
         } catch (error) {
           failure = error;
           throw error;
@@ -243,7 +323,7 @@ export class SharedSegmenterIndex implements FullTextIndex {
             ),
           });
         pendingBytes += size;
-        if (documentChanges.size >= 32) await flush();
+        if (documentChanges.size >= DELTA_DOCS || opsLeft < 8) await flush();
       },
       delete: async (path: string) => {
         guard();
@@ -251,7 +331,7 @@ export class SharedSegmenterIndex implements FullTextIndex {
         remove(path, old ?? null);
         documentChanges.set(path, null);
         pendingBytes += old ? encode.encode(JSON.stringify(old)).byteLength : 0;
-        if (documentChanges.size >= 32 || pendingBytes >= 1024 * 1024) await flush();
+        if (documentChanges.size >= DELTA_DOCS || pendingBytes >= 1024 * 1024 || opsLeft < 8) await flush();
       },
       close: async () => {
         guard();
@@ -437,63 +517,297 @@ export class SharedSegmenterIndex implements FullTextIndex {
       cursor = page.truncated ? page.cursor : undefined;
     } while (cursor);
   }
-  /** Caller must serialize with the vault writer; grace protects searches holding an older root. */
-  async collectGarbage(ref: VaultRef, options: { execute?: boolean; graceMs?: number } = {}) {
+  /**
+   * Unreferenced pages (failed checkpoints, replaced roots). Repeat `collectGarbageStep`
+   * until `done`. Default is a dry run; `execute` deletes objects older than the grace period.
+   * A manifest change aborts the sweep instead of deleting. Caller must serialize with the writer.
+   */
+  async collectGarbage(ref: VaultRef, options: { execute?: boolean; graceMs?: number } = {}): Promise<string[]> {
+    const keys: string[] = [];
+    for (let step = 0; step < 10_000; step++) {
+      const page = await this.collectGarbageStep(ref, { ...options, maxOps: 200 });
+      keys.push(...page.keys);
+      if (page.done) return keys;
+    }
+    throw new Error("Index GC did not finish");
+  }
+  async collectGarbageStep(
+    ref: VaultRef,
+    options: { execute?: boolean; graceMs?: number; maxOps?: number } = {},
+  ): Promise<IndexGcStep> {
+    const execute = options.execute === true;
+    const graceMs = options.graceMs ?? 86_400_000;
+    const maxOps = Math.max(1, Math.min(options.maxOps ?? 200, 800));
+    const prefix = this.prefix(ref);
+    let state = await this.gcLoad(ref);
+    if (state && (state.version !== 1 || state.execute !== execute || state.graceMs !== graceMs)) {
+      await this.clearGc(ref);
+      state = null;
+    }
+    if (!state) state = await this.gcBegin(ref, execute, graceMs);
+    let ops = 0;
+    const keys: string[] = [];
+    const deletedBefore = state.deleted;
+    const budget = () => ops < maxOps;
+    if (state.phase === "mark") {
+      while (budget() && state.work.length) {
+        const item = state.work.pop()!;
+        ops++;
+        if (item.type === "page") await this.gcVisit(prefix, item.r2, state);
+        else {
+          const page = await this.bucket.list({
+            prefix: item.prefix,
+            ...(item.cursor ? { cursor: item.cursor } : {}),
+          });
+          for (const object of page.objects) state.buffered.push(object.key);
+          if (page.truncated) state.work.push({ type: "list", prefix: item.prefix, cursor: page.cursor });
+        }
+        while (state.buffered.length >= 400 && budget()) {
+          ops++;
+          await this.gcFlush(prefix, state);
+        }
+      }
+      while (!state.work.length && state.buffered.length && budget()) {
+        ops++;
+        await this.gcFlush(prefix, state);
+      }
+      if (!state.work.length && !state.buffered.length) state.phase = "fold";
+    }
+    if (state.phase === "fold" && budget()) {
+      const bloom = await this.gcBloom(prefix, state);
+      while (budget() && state.foldNext < state.chunks) {
+        ops++;
+        const chunkKey = `${prefix}gc-live/${String(state.foldNext).padStart(6, "0")}.json`;
+        const chunk = await this.bucket.get(chunkKey);
+        const live = chunk ? await chunk.json<string[]>() : [];
+        for (const key of live) bloom.add(key);
+        ops++;
+        await this.bucket.put(`${prefix}gc-bloom.bin`, bloom.bytes());
+        state.foldNext++;
+      }
+      if (state.foldNext >= state.chunks) state.phase = "sweep";
+    }
+    if (state.phase === "sweep" && budget()) {
+      if (!(await this.gcStable(ref, state))) {
+        await this.clearGc(ref);
+        return { done: false, phase: "mark", keys: [], deleted: 0, scanned: state.scanned };
+      }
+      ops++;
+      const page = await this.bucket.list({
+        prefix,
+        ...(state.listCursor ? { cursor: state.listCursor } : {}),
+      });
+      const bloom = await this.gcBloom(prefix, state);
+      const doomed: string[] = [];
+      const threshold = Date.now() - state.graceMs;
+      for (const object of page.objects) {
+        state.scanned++;
+        if (this.gcMeta(prefix, object.key) || bloom.has(object.key)) continue;
+        if (object.uploaded.getTime() >= threshold) continue;
+        doomed.push(object.key);
+      }
+      if (execute && doomed.length) {
+        if (!(await this.gcStable(ref, state))) {
+          await this.clearGc(ref);
+          return { done: false, phase: "mark", keys: [], deleted: 0, scanned: state.scanned };
+        }
+        for (let offset = 0; offset < doomed.length; offset += 100) {
+          ops++;
+          await this.bucket.delete(doomed.slice(offset, offset + 100));
+        }
+        state.deleted += doomed.length;
+      }
+      keys.push(...doomed);
+      state.listCursor = page.truncated ? page.cursor : undefined;
+      if (!page.truncated) state.phase = "cleanup";
+    }
+    if (state.phase === "cleanup" && budget()) {
+      ops++;
+      await this.clearGc(ref);
+      return { done: true, phase: "done", keys, deleted: state.deleted - deletedBefore, scanned: state.scanned };
+    }
+    if (state.phase !== "cleanup") {
+      ops++;
+      await this.bucket.put(`${prefix}gc.json`, JSON.stringify(state));
+    }
+    return {
+      done: false,
+      phase: state.phase,
+      keys,
+      deleted: state.deleted - deletedBefore,
+      scanned: state.scanned,
+    };
+  }
+  private gcMeta(prefix: string, key: string): boolean {
+    return (
+      key === `${prefix}state.json` ||
+      key === `${prefix}gc.json` ||
+      key === `${prefix}gc-bloom.bin` ||
+      key.startsWith(`${prefix}gc-live/`)
+    );
+  }
+  private async gcLoad(ref: VaultRef): Promise<GcState | null> {
+    const object = await this.bucket.get(`${this.prefix(ref)}gc.json`);
+    if (!object) return null;
+    const state = await object.json<GcState>();
+    return state?.version === 1 ? state : null;
+  }
+  private async gcBegin(ref: VaultRef, execute: boolean, graceMs: number): Promise<GcState> {
     const saved = await this.state(ref);
-    const live = new Set<string>([saved.key]);
+    const prefix = this.prefix(ref);
+    const state: GcState = {
+      version: 1,
+      phase: "mark",
+      execute,
+      graceMs,
+      stateEtag: saved.etag ?? "",
+      manifests: [],
+      work: [],
+      chunks: 0,
+      buffered: [saved.key],
+      foldNext: 0,
+      scanned: 0,
+      deleted: 0,
+    };
     for (const [generation, format] of [
       [saved.state.active, saved.state.activeFormat],
       [saved.state.building, saved.state.buildingFormat],
     ] as const) {
       if (!generation) continue;
-      const prefix = `${this.prefix(ref)}${generation}/`;
+      const generationPrefix = `${prefix}${generation}/`;
       if (format !== 2) {
-        let cursor: string | undefined;
-        do {
-          const page = await this.bucket.list({ prefix, ...(cursor ? { cursor } : {}) });
-          for (const value of page.objects) live.add(value.key);
-          cursor = page.truncated ? page.cursor : undefined;
-        } while (cursor);
+        state.work.push({ type: "list", prefix: generationPrefix });
         continue;
       }
-      const key = `${prefix}manifest.json`;
-      live.add(key);
+      const key = `${generationPrefix}manifest.json`;
+      state.buffered.push(key);
       const object = await this.bucket.get(key);
       if (!object) continue;
+      state.manifests.push({ key, etag: object.etag });
       const manifest = await object.json<Manifest>();
-      for (const entry of manifest.delta?.documents ?? [])
-        if (entry.value) {
-          if (!entry.value.r2.startsWith(`${prefix}notes/`)) throw new Error("Cross-vault snippet reference");
-          live.add(entry.value.r2);
-        }
-      const docs = new PostingTree<DocumentState>(this.bucket, `${prefix}pages/`);
-      await docs.references(
-        manifest.documents,
-        async (doc) => {
-          if (!doc.r2.startsWith(`${prefix}notes/`)) throw new Error("Cross-vault snippet reference");
-          live.add(doc.r2);
-        },
-        live,
-      );
-      await new PostingTree<Posting>(this.bucket, `${prefix}pages/`).references(
-        manifest.postings,
-        async () => {},
-        live,
-      );
+      const note = (r2: string) => {
+        if (!r2.startsWith(`${generationPrefix}notes/`)) throw new Error("Cross-vault snippet reference");
+        state.buffered.push(r2);
+      };
+      for (const entry of manifest.delta?.documents ?? []) if (entry.value) note(entry.value.r2);
+      for (const entry of manifest.delta?.postings ?? []) if (entry.value) note(entry.value.r2);
+      if (manifest.documents) state.work.push({ type: "page", r2: manifest.documents.r2 });
+      if (manifest.postings) state.work.push({ type: "page", r2: manifest.postings.r2 });
     }
-    const garbage: string[] = [];
+    return state;
+  }
+  private async gcVisit(prefix: string, r2: string, state: GcState): Promise<void> {
+    if (!r2.startsWith(prefix)) throw new Error("Cross-vault posting reference");
+    const object = await this.bucket.get(r2);
+    if (!object) throw new Error("Missing shared posting page");
+    state.buffered.push(r2);
+    const node = await object.json<{ entries?: Array<{ value?: { r2?: string } }>; children?: TreeRef[] }>();
+    if (node.children) {
+      for (const child of [...node.children].reverse()) {
+        if (!child.r2.startsWith(prefix)) throw new Error("Cross-vault posting reference");
+        state.work.push({ type: "page", r2: child.r2 });
+      }
+      return;
+    }
+    for (const entry of node.entries ?? []) {
+      const note = entry.value?.r2;
+      if (!note) continue;
+      if (!note.startsWith(prefix) || !note.includes("/notes/")) throw new Error("Cross-vault snippet reference");
+      state.buffered.push(note);
+    }
+  }
+  private async gcFlush(prefix: string, state: GcState): Promise<void> {
+    const body = state.buffered.splice(0, 400);
+    if (!body.length) return;
+    await this.bucket.put(`${prefix}gc-live/${String(state.chunks).padStart(6, "0")}.json`, JSON.stringify(body));
+    state.chunks++;
+  }
+  private async gcBloom(prefix: string, state: GcState): Promise<Bloom> {
+    const key = `${prefix}gc-bloom.bin`;
+    if (state.foldNext === 0) return Bloom.create();
+    const object = await this.bucket.get(key);
+    if (!object) return Bloom.create();
+    return Bloom.from(new Uint8Array(await object.arrayBuffer()));
+  }
+  private async gcStable(ref: VaultRef, state: GcState): Promise<boolean> {
+    const saved = await this.state(ref);
+    if ((saved.etag ?? "") !== state.stateEtag) return false;
+    for (const manifest of state.manifests) {
+      const object = await this.bucket.get(manifest.key);
+      if ((object?.etag ?? "") !== manifest.etag) return false;
+    }
+    return true;
+  }
+  private async clearGc(ref: VaultRef): Promise<void> {
+    const prefix = this.prefix(ref);
+    const keys = [`${prefix}gc.json`, `${prefix}gc-bloom.bin`];
     let cursor: string | undefined;
-    const threshold = Date.now() - (options.graceMs ?? 86_400_000);
     do {
-      const page = await this.bucket.list({ prefix: this.prefix(ref), ...(cursor ? { cursor } : {}) });
-      for (const object of page.objects)
-        if (!live.has(object.key) && object.uploaded.getTime() < threshold) garbage.push(object.key);
+      const page = await this.bucket.list({ prefix: `${prefix}gc-live/`, ...(cursor ? { cursor } : {}) });
+      keys.push(...page.objects.map((object) => object.key));
       cursor = page.truncated ? page.cursor : undefined;
     } while (cursor);
-    if (options.execute) {
-      if ((await this.state(ref)).etag !== saved.etag) throw new Error("Index generation changed during GC");
-      for (let i = 0; i < garbage.length; i += 100) await this.bucket.delete(garbage.slice(i, i + 100));
-    }
-    return garbage;
+    for (let offset = 0; offset < keys.length; offset += 100)
+      await this.bucket.delete(keys.slice(offset, offset + 100));
   }
+}
+
+type GcWork = { type: "page"; r2: string } | { type: "list"; prefix: string; cursor?: string };
+type GcState = {
+  version: 1;
+  phase: "mark" | "fold" | "sweep" | "cleanup";
+  execute: boolean;
+  graceMs: number;
+  stateEtag: string;
+  manifests: Array<{ key: string; etag: string }>;
+  work: GcWork[];
+  chunks: number;
+  buffered: string[];
+  foldNext: number;
+  scanned: number;
+  deleted: number;
+  listCursor?: string;
+};
+
+const BLOOM_BITS = 28_755_000;
+const BLOOM_HASHES = 20;
+
+class Bloom {
+  private constructor(private readonly bits: Uint8Array) {}
+  static create(): Bloom {
+    return new Bloom(new Uint8Array(Math.ceil(BLOOM_BITS / 8)));
+  }
+  static from(bits: Uint8Array): Bloom {
+    const bloom = Bloom.create();
+    bloom.bits.set(bits.subarray(0, bloom.bits.length));
+    return bloom;
+  }
+  add(key: string): void {
+    for (const bit of this.bitsOf(key)) {
+      const byte = bit >> 3;
+      this.bits[byte] = (this.bits[byte] ?? 0) | (1 << (bit & 7));
+    }
+  }
+  has(key: string): boolean {
+    return this.bitsOf(key).every((bit) => (this.bits[bit >> 3]! & (1 << (bit & 7))) !== 0);
+  }
+  bytes(): Uint8Array {
+    return this.bits;
+  }
+  private bitsOf(key: string): number[] {
+    const first = fnv(key, 0x811c9dc5);
+    const second = fnv(key, 0x01000193) | 1;
+    const bits: number[] = [];
+    for (let hash = 0; hash < BLOOM_HASHES; hash++) bits.push(((first + Math.imul(hash, second)) >>> 0) % BLOOM_BITS);
+    return bits;
+  }
+}
+
+function fnv(text: string, seed: number): number {
+  let hash = seed >>> 0;
+  for (let index = 0; index < text.length; index++) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
 }

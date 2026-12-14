@@ -72,6 +72,7 @@ export type IndexStateRow = {
 
 export type InternalOp = {
   execute?: unknown;
+  graceMs?: unknown;
   contentType?: unknown;
   op: string;
   path?: unknown;
