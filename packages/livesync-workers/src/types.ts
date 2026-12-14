@@ -227,8 +227,26 @@ export function isHiddenPath(path: string): boolean {
   return path.split("/").some((segment) => segment.startsWith("."));
 }
 
+/** Prefix LiveSync's hidden-file sync adds ("i:.obsidian/app.json"). It names the same file. */
+export const INTERNAL_FILE_PREFIX = "i:";
+
+export function isInternalFilePath(path: string): boolean {
+  return path.startsWith(INTERNAL_FILE_PREFIX);
+}
+
+/** Paths recorded as external files are not vault notes. */
+export function isExternalFilePath(path: string): boolean {
+  return /^(?:i:)?file:/i.test(path);
+}
+
+/** Most paths one `readNotes` round trip to the vault object serves. */
+export const READ_NOTES_BATCH_SIZE = 50;
+
 export function isReservedPath(path: string, reservedPaths: string[]): boolean {
-  const normalized = path.replace(/^\/+|\/+$/g, "");
+  const normalized = (isInternalFilePath(path) ? path.slice(INTERNAL_FILE_PREFIX.length) : path).replace(
+    /^\/+|\/+$/g,
+    "",
+  );
   return reservedPaths.some((reserved) => {
     const base = reserved.replace(/^\/+|\/+$/g, "");
     return base !== "" && (normalized === base || normalized.startsWith(`${base}/`));

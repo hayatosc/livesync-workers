@@ -7,6 +7,7 @@ import { defaultFtsCache, ftsSearch, readFtsPhase } from "../search/fts-index.js
 import { extractSnippet } from "../search/fts/search.js";
 import {
   isReservedPath,
+  READ_NOTES_BATCH_SIZE,
   type DailyNoteSettings,
   type FullTextSearchHit,
   type VaultBindings,
@@ -245,12 +246,14 @@ class VaultClient implements Vault {
     const visible = paths.filter((path) => !this.hidden(path));
     const contents: Record<string, string | null> = {};
     for (const path of paths) contents[path] = null;
-    if (visible.length === 0) return contents;
-    const payload = await this.internal<{ contents: Record<string, string | null> }>({
-      op: "readNotes",
-      paths: visible,
-    });
-    return { ...contents, ...payload.contents };
+    for (let offset = 0; offset < visible.length; offset += READ_NOTES_BATCH_SIZE) {
+      const payload = await this.internal<{ contents: Record<string, string | null> }>({
+        op: "readNotes",
+        paths: visible.slice(offset, offset + READ_NOTES_BATCH_SIZE),
+      });
+      Object.assign(contents, payload.contents);
+    }
+    return contents;
   }
 
   async writeNote(path: string, content: string, expectedBaseHash: string): Promise<WriteVaultNoteResult> {

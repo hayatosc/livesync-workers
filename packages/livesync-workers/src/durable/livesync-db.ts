@@ -25,7 +25,9 @@ import {
   secretEquals,
 } from "../livesync/http.js";
 import {
+  isExternalFilePath,
   parseVaultObjectName,
+  READ_NOTES_BATCH_SIZE,
   vaultObjectName,
   type FullTextIndex,
   type FullTextIndexWriter,
@@ -1113,7 +1115,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
       }
       case "readNote": {
         const path = typeof body.path === "string" ? body.path : "";
-        if (!path || !this.dbExists()) return json({ content: null });
+        if (!path || isExternalFilePath(path) || !this.dbExists()) return json({ content: null });
         // Hidden files synced by LiveSync ("internal files") carry an "i:" prefix.
         const content = (await this.fileContent(path)) ?? (await this.fileContent(`i:${path}`));
         return json({ content });
@@ -1121,15 +1123,15 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
       case "readNotes": {
         // Batch read for FTS snippets: one DO round trip for all hits.
         const paths = Array.isArray(body.paths)
-          ? body.paths.filter((p): p is string => typeof p === "string").slice(0, 50)
+          ? body.paths.filter((p): p is string => typeof p === "string").slice(0, READ_NOTES_BATCH_SIZE)
           : [];
         const contents: Record<string, string | null> = {};
         for (const path of paths) contents[path] = null;
         if (this.dbExists() && paths.length > 0) {
           // Single pass over winning revisions; per-path lookups would repeat
           // the JSON-scan fallback that once blew the DO CPU limit.
-          const wanted = new Set(paths);
-          for (const row of this.listNoteRevisionsForFts(paths)) {
+          const wanted = new Set(paths.filter((path) => !isExternalFilePath(path)));
+          for (const row of this.listNoteRevisionsForFts([...wanted])) {
             if (wanted.has(row.fts_path) && contents[row.fts_path] == null) {
               contents[row.fts_path] = await this.fileContentForRow(row);
             }

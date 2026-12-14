@@ -54,6 +54,16 @@ describe("Vault.writeNote", () => {
     });
   });
 
+  it("refuses the hidden-file alias of a reserved path", async () => {
+    const { vault, fetch } = vaultWith([]);
+    await expect(vault.writeNote("i:.kuro/MEMORY.md", "x", "")).resolves.toEqual({
+      ok: false,
+      error: "FORBIDDEN_PATH",
+      path: "i:.kuro/MEMORY.md",
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("refuses writes into reserved paths", async () => {
     const { vault, fetch } = vaultWith([]);
     await expect(vault.writeNote(".kuro/MEMORY.md", "x", "")).resolves.toEqual({
@@ -164,6 +174,21 @@ describe("Vault.appendToNote", () => {
       error: "NOT_FOUND",
       path: "missing.md",
     });
+  });
+});
+
+describe("Vault.readNotes", () => {
+  it("splits paths into the batches the vault object serves", async () => {
+    const paths = Array.from({ length: 51 }, (_, index) => `n${index}.md`);
+    const { vault, fetch } = vaultWith([
+      Response.json({ contents: Object.fromEntries(paths.slice(0, 50).map((path) => [path, "a"])) }),
+      Response.json({ contents: { "n50.md": "b" } }),
+    ]);
+    const contents = await vault.readNotes(paths);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await expect(fetch.mock.calls[0]![0].json()).resolves.toMatchObject({ paths: paths.slice(0, 50) });
+    await expect(fetch.mock.calls[1]![0].json()).resolves.toMatchObject({ paths: ["n50.md"] });
+    expect(contents["n50.md"]).toBe("b");
   });
 });
 

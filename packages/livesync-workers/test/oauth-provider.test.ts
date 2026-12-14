@@ -143,4 +143,13 @@ describe("OAuth provider token scope enforcement", () => {
     });
     expect((await apiProps(fetch, restored.access_token)).scope).toEqual(["vault:read", "vault:write"]);
   });
+
+  it("redirects public HTTP requests to HTTPS before OAuth validation", async () => {
+    const { fetch } = setup();
+    const response = await fetch(new Request("http://vault.example/authorize?client_id=1"));
+    expect(response.status).toBe(301);
+    expect(response.headers.get("Location")).toBe("https://vault.example/authorize?client_id=1");
+    const local = await fetch(new Request("http://127.0.0.1/authorize?client_id=1"));
+    expect(local.status).not.toBe(301);
+  });
 });
