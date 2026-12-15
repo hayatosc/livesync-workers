@@ -14,6 +14,7 @@ import { mapBatches, limitConcurrency } from "../storage/concurrency.js";
 import { hashText } from "../search/chunk-md.js";
 import { removeNoteVectors, upsertNoteVectors } from "../search/vector-index.js";
 import { deleteFtsIndex } from "../search/fts-index.js";
+import { isIndexContinue } from "../search/shared-segmenter.js";
 import {
   CHANGES_IDLE_HEADER,
   DB_NAME_HEADER,
@@ -63,6 +64,7 @@ import {
   INDEX_ALARM_DELAY_MS,
   INDEX_BATCH_SIZE,
   INDEX_MAX_ATTEMPTS,
+  INDEX_PUBLICATION_MAX_STALLS,
   INDEX_RETRY_DELAY_MS,
   INDEX_VERSION_META_KEY,
 } from "./settings.js";
@@ -910,7 +912,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
         (request.method === "POST" && path === "/internal/purge") ||
         (request.method === "POST" &&
           path === "/internal/op" &&
-          ["reindex", "ftsRebuild", "filesRebuild", "contentGc"].includes(String(body.op)));
+          ["reindex", "ftsRebuild", "filesRebuild", "contentGc", "indexGc"].includes(String(body.op)));
       return await (maintenance ? this.withMaintenance(operation) : operation());
     } catch (error) {
       if (error instanceof RequestLimitError) return couchError(413, "request_entity_too_large", error.message);
@@ -1086,6 +1088,44 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
         });
         return json({ execute: body.execute === true, keys: garbage });
       }
+      case "indexGc": {
+        const ref = this.vaultRef();
+        const fullText = ref ? this.bindings().fullText : undefined;
+        if (!ref || !fullText?.collectGarbageStep) return json({ error: "INDEX_GC_UNAVAILABLE" }, { status: 409 });
+        const graceMs = typeof body.graceMs === "number" && Number.isFinite(body.graceMs) ? body.graceMs : undefined;
+        // Several bounded steps per call, still under one invocation's subrequest cap.
+        // Repeat until `done`. This does not run unless an operator calls it.
+        let ops = 0;
+        let deleted = 0;
+        let scanned = 0;
+        const keys: string[] = [];
+        let step: { done: boolean; phase: string; keys: string[]; deleted: number; scanned: number } = {
+          done: false,
+          phase: "mark",
+          keys: [],
+          deleted: 0,
+          scanned: 0,
+        };
+        while (ops < 600 && !step.done) {
+          step = await fullText.collectGarbageStep(ref, {
+            execute: body.execute === true,
+            ...(graceMs === undefined ? {} : { graceMs }),
+            maxOps: 120,
+          });
+          ops += 120;
+          deleted += step.deleted;
+          scanned = step.scanned;
+          if (keys.length < 100) keys.push(...step.keys.slice(0, 100 - keys.length));
+        }
+        return json({
+          execute: body.execute === true,
+          done: step.done,
+          phase: step.phase,
+          deleted,
+          scanned,
+          keys,
+        });
+      }
       case "filesRebuild": {
         const mirror = this.fileMirror();
         if (!mirror) return json({ error: "FILE_MIRROR_DISABLED" }, { status: 409 });
@@ -1212,6 +1252,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
             error: this.getMeta(FTS_ERROR_META_KEY),
             ...(this.externalFullText() ? {} : { pending: this.builtInFullText.countFtsPending() }),
           },
+          publicationError: this.getMeta("index_publication_error"),
         });
       default:
         return json({ error: "Unknown op" }, { status: 400 });
@@ -1508,10 +1549,13 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     }
   }
 
+  private indexRetryDelayMs: number | null = null;
+
   private async runAlarm(): Promise<void> {
     let canMirror = false;
     let nextTurn: "index" | "checkpoint" | undefined;
     const started = Date.now();
+    this.indexRetryDelayMs = null;
     try {
       await this.exclusive(async () => {
         await this.resolveVaultIdentity();
@@ -1542,18 +1586,26 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
       const preparedAt = Date.now();
       // Tokenization, posting-page uploads and manifest CAS never hold the
       // canonical request lock. The maintenance lock still orders publishers.
-      const publicationRetry = (await result.publish?.()) ?? false;
+      const published = (await result.publish?.()) ?? {
+        retry: false,
+        resume: false,
+        documents: 0,
+        postings: 0,
+        stalls: 0,
+      };
       const publishedAt = Date.now();
+      const delay = this.indexRetryDelayMs;
       const complete = await this.exclusive(async () => {
         this.setMeta("maintenance_turn", nextTurn!);
         if (this.checkpointWork()) await this.scheduleIndexing(25);
-        else if (result.more || result.worked) await this.scheduleIndexing(0);
-        else if (result.retry || publicationRetry) await this.scheduleIndexing(INDEX_RETRY_DELAY_MS);
+        else if (published.resume || result.more || result.worked) await this.scheduleIndexing(delay ?? 0);
+        else if (result.retry || published.retry) await this.scheduleIndexing(delay ?? INDEX_RETRY_DELAY_MS);
         else await this.builtInFullText.maybeRunFtsBuild();
         return (
           !result.more &&
           !result.retry &&
-          !publicationRetry &&
+          !published.retry &&
+          !published.resume &&
           !this.hasFullTextBacklog() &&
           !this.first(`SELECT 1 FROM index_state WHERE pending = 1 LIMIT 1`) &&
           this.indexedSeq() >= this.currentSeq()
@@ -1568,7 +1620,11 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
         publicationPaths: result.publicationPaths ?? 0,
         publicationBatchSize: this.indexPublicationBatchSize(),
         more: result.more,
-        retry: result.retry || publicationRetry,
+        retry: result.retry || published.retry,
+        resume: published.resume,
+        resumeDocuments: published.documents,
+        resumePostings: published.postings,
+        stalls: published.stalls,
         complete,
       });
     } catch (error) {
@@ -1596,7 +1652,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     retry: boolean;
     worked: boolean;
     publicationPaths?: number;
-    publish?: () => Promise<boolean>;
+    publish?: () => Promise<{ retry: boolean; resume: boolean; documents: number; postings: number; stalls: number }>;
   }> {
     const ref = this.vaultRef();
     if (!ref || !this.dbExists()) return { more: false, retry: false, worked: false };
@@ -1775,35 +1831,59 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
             publish: async () => {
               let failed = false;
               let requestLimited = false;
+              let resume: { cursor: string; documents: number; postings: number } | null = null;
               try {
                 const writer = await fullText!.openWriter(ref);
                 for (const work of publication) await work(writer);
                 await writer.close();
               } catch (error) {
-                failed = true;
-                requestLimited = /Too many API requests by single Worker invocation|Too many subrequests/i.test(
-                  String(error),
-                );
-                console.warn("Full-text publication failed", {
-                  message: String(error),
-                  stack: error instanceof Error ? error.stack : undefined,
-                });
+                if (isIndexContinue(error)) {
+                  resume = {
+                    cursor: error.cursor,
+                    documents: error.remainingDocuments,
+                    postings: error.remainingPostings,
+                  };
+                } else {
+                  failed = true;
+                  requestLimited = /Too many API requests by single Worker invocation|Too many subrequests/i.test(
+                    String(error),
+                  );
+                  console.warn("Full-text publication failed", {
+                    message: String(error),
+                    stack: error instanceof Error ? error.stack : undefined,
+                  });
+                }
               }
               return this.exclusive(async () => {
                 // Recovery/rebuild invalidates the entire snapshot. Normal writes
                 // invalidate only the paths whose source revisions actually changed.
-                if (this.indexPublicationEpoch !== preparedEpoch || !this.dbExists()) return true;
+                if (this.indexPublicationEpoch !== preparedEpoch || !this.dbExists())
+                  return { retry: true, resume: false, documents: 0, postings: 0, stalls: 0 };
+                if (resume) return this.noteIndexResume(resume, attemptedPaths);
                 if (failed) {
-                  // Dense notes can touch most posting pages. Reduce the next slice
-                  // rather than repeating the same over-limit batch indefinitely.
-                  if (requestLimited)
+                  // A batch that still exceeds the cap shrinks. Attempts are not
+                  // cleared on the next pass, so the note cannot be retried forever.
+                  if (requestLimited) {
                     this.setMeta(
                       "index_publication_batch_size",
                       String(Math.max(1, Math.floor(this.indexPublicationBatchSize() / 2))),
                     );
-                  for (const path of attemptedPaths)
-                    this.sqlExec("UPDATE index_state SET attempts=attempts+1 WHERE path=?", path);
-                  return true;
+                    this.indexRetryDelayMs = INDEX_RETRY_DELAY_MS;
+                  }
+                  let retry = false;
+                  for (const path of attemptedPaths) {
+                    const attempts =
+                      this.first<{ attempts: number }>(
+                        "UPDATE index_state SET attempts=attempts+1 WHERE path=? RETURNING attempts",
+                        path,
+                      )?.attempts ?? INDEX_MAX_ATTEMPTS;
+                    if (attempts >= INDEX_MAX_ATTEMPTS) {
+                      const message = `gave up indexing ${path} after ${attempts} failed publications`;
+                      console.warn("Full-text publication giving up on note", { path, attempts });
+                      this.setMeta("index_publication_error", message);
+                    } else retry = true;
+                  }
+                  return { retry, resume: false, documents: 0, postings: 0, stalls: 0 };
                 }
                 let stale = false;
                 for (const [path, row] of prepared) {
@@ -1822,17 +1902,19 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
                   if (!row) this.sqlExec("DELETE FROM index_state WHERE path=?", path);
                   else
                     this.sqlExec(
-                      `UPDATE index_state SET doc_id=?,hash=?,fts_hash=?,chunks=?,pending=?,attempts=? WHERE path=?`,
+                      `UPDATE index_state SET doc_id=?,hash=?,fts_hash=?,chunks=?,pending=?,attempts=0 WHERE path=?`,
                       row.doc_id,
                       row.hash,
                       row.fts_hash,
                       row.chunks,
                       row.pending,
-                      row.attempts,
                       path,
                     );
                 }
-                return stale;
+                this.sqlExec(
+                  `DELETE FROM meta WHERE key IN ('index_publication_error','index_publication_stalls','index_publication_cursor')`,
+                );
+                return { retry: stale, resume: false, documents: 0, postings: 0, stalls: 0 };
               });
             },
           }
@@ -2018,7 +2100,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
          ON CONFLICT(path) DO UPDATE SET
            doc_id = excluded.doc_id, hash = excluded.hash, fts_hash = excluded.fts_hash,
            chunks = excluded.chunks, pending = excluded.pending,
-           attempts = CASE WHEN excluded.pending = 1 THEN index_state.attempts + 1 ELSE 0 END`,
+           attempts = CASE WHEN excluded.pending = 1 THEN index_state.attempts + 1 ELSE index_state.attempts END`,
         path,
         row.id,
         hash,
@@ -2059,6 +2141,39 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
 
   /** Re-send every note to the full-text index (external: per note; built-in: new segments). */
   private indexPublicationEpoch = 0;
+
+  /** A checkpoint that moved the manifest resumes immediately. A repeated cursor backs off, then stops. */
+  private noteIndexResume(
+    resume: { cursor: string; documents: number; postings: number },
+    attemptedPaths: Set<string>,
+  ): { retry: boolean; resume: boolean; documents: number; postings: number; stalls: number } {
+    const previous = this.getMeta("index_publication_cursor");
+    const stalls = previous === resume.cursor ? Number(this.getMeta("index_publication_stalls") ?? "0") + 1 : 0;
+    this.setMeta("index_publication_cursor", resume.cursor);
+    this.setMeta("index_publication_stalls", String(stalls));
+    const progress = { documents: resume.documents, postings: resume.postings, stalls };
+    if (stalls >= INDEX_PUBLICATION_MAX_STALLS) {
+      const message = `full-text publication made no progress for ${stalls} checkpoints (${resume.documents} documents, ${resume.postings} postings still buffered)`;
+      console.warn("Full-text publication giving up after stalled checkpoints", {
+        stalls,
+        documents: resume.documents,
+        postings: resume.postings,
+        cursor: resume.cursor,
+      });
+      this.setMeta("index_publication_error", message);
+      for (const path of attemptedPaths)
+        this.sqlExec("UPDATE index_state SET attempts=? WHERE path=?", INDEX_MAX_ATTEMPTS, path);
+      return { retry: false, resume: false, ...progress };
+    }
+    this.indexRetryDelayMs =
+      stalls === 0 ? null : Math.min(INDEX_RETRY_DELAY_MS * 2 ** Math.min(stalls, 5), 15 * 60_000);
+    console.log("Full-text publication checkpoint", {
+      remainingDocuments: resume.documents,
+      remainingPostings: resume.postings,
+      stalls,
+    });
+    return { retry: false, resume: true, ...progress };
+  }
 
   private requestFullTextRebuild(): void {
     this.indexPublicationEpoch++;

@@ -356,6 +356,51 @@ it("continues pending-only batches without requiring another foreground request"
   });
 });
 
+it("gives up on a publication that keeps exceeding the subrequest cap", async () => {
+  const stub = await fixture("publication-give-up");
+  await stub.fetch(
+    bulk([
+      {
+        _id: "n-1",
+        _rev: "1-fixed",
+        type: "plain",
+        path: "n-1.md",
+        data: "東京 API",
+      },
+    ]),
+  );
+  await runInDurableObject(stub, async (instance: PersistentVaultDO, state) => {
+    const mutable = instance as unknown as { bindings(): VaultBindings };
+    const original = mutable.bindings.bind(instance);
+    let opened = 0;
+    const fullText = new Proxy(original().fullText!, {
+      get(target, key) {
+        const value = Reflect.get(target, key);
+        if (key !== "openWriter") return typeof value === "function" ? value.bind(target) : value;
+        return async () => {
+          opened++;
+          throw new Error("Too many API requests by single Worker invocation");
+        };
+      },
+    });
+    mutable.bindings = () => ({ ...original(), fullText });
+    try {
+      for (let attempt = 0; attempt < 40; attempt++) await instance.alarm();
+      const stopped = opened;
+      await instance.alarm();
+      expect(opened).toBe(stopped);
+      expect(stopped).toBeGreaterThan(0);
+      expect(stopped).toBeLessThanOrEqual(20);
+      expect(
+        state.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE key='index_publication_error'").one()
+          .value,
+      ).toContain("gave up indexing");
+    } finally {
+      mutable.bindings = original;
+    }
+  });
+});
+
 it("reduces over-limit index batches durably and finishes without losing pending notes", async () => {
   const stub = await fixture("adaptive-publication-batch");
   await stub.fetch(

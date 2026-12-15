@@ -2,6 +2,7 @@ import { env } from "cloudflare:test";
 import { it, expect } from "vitest";
 import { PostingTree, type TreeRef } from "../../packages/livesync-workers/src/search/posting-tree.js";
 import { SegmenterFullTextIndex } from "../../packages/livesync-workers/src/search/segmenter-index.js";
+import { isIndexContinue } from "../../packages/livesync-workers/src/search/shared-segmenter.js";
 import { indexNote, searchWordIndex } from "../../packages/livesync-workers/src/search/segmenter-analysis.js";
 import type { FullTextNote } from "../../packages/livesync-workers/src/types.js";
 import type { TestEnv } from "./entry.js";
@@ -146,6 +147,145 @@ it("preserves legacy BM25, AND, phrase positions, field weights and original hig
   expect(filtered.hits.every((hit) => hit.path.startsWith("Projects/") && hit.path !== "Projects/API_0.md")).toBe(true);
   expect((await index.search({ ...ref, tenantId: "other" }, "API", 5)).hits).toHaveLength(0);
 });
+async function listKeys(prefix: string): Promise<string[]> {
+  const keys: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await bucket.list({ prefix, ...(cursor ? { cursor } : {}) });
+    keys.push(...page.objects.map((object) => object.key));
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  return keys;
+}
+
+it("applies a large posting backlog in bounded pages and does not rewrite unchanged leaves", async () => {
+  const tree = new PostingTree<number>(bucket, `tree-test/budget-${crypto.randomUUID()}/`);
+  const total = 4096;
+  const changes = new Map<string, number | null>(
+    Array.from({ length: total }, (_, index) => [`k${String(index).padStart(5, "0")}`, index]),
+  );
+  let root: TreeRef | null = null;
+  let wrote = 0;
+  for (let step = 0; step < 64 && changes.size; step++) {
+    const pending = new Map(changes);
+    const result = await tree.applyBounded(root, pending, { maxPages: 4, maxOps: 40 });
+    expect(result.wrote).toBeLessThanOrEqual(8);
+    expect(result.pending.length).toBeLessThan(changes.size);
+    wrote += result.wrote;
+    root = result.root;
+    changes.clear();
+    for (const entry of result.pending) changes.set(entry.key, entry.value);
+  }
+  expect(changes.size).toBe(0);
+  expect(wrote).toBeGreaterThan(0);
+  expect(wrote).toBeLessThan(80);
+  const again = await tree.applyBounded(
+    root,
+    new Map(Array.from({ length: total }, (_, index) => [`k${String(index).padStart(5, "0")}`, index])),
+    { maxPages: 8, maxOps: 80 },
+  );
+  expect(again.wrote).toBe(0);
+  expect(again.pending).toEqual([]);
+  expect(await tree.get(again.root, "k00000")).toBe(0);
+  expect(await tree.get(again.root, "k04095")).toBe(4095);
+  const one = await tree.applyBounded(again.root, new Map([["k00010", 999]]), { maxPages: 4, maxOps: 40 });
+  expect(one.wrote).toBeGreaterThan(0);
+  expect(one.wrote).toBeLessThanOrEqual(4);
+  expect(await tree.get(one.root, "k00010")).toBe(999);
+  expect(await tree.get(again.root, "k00010")).toBe(10);
+});
+
+it("retries a partial posting upload onto the same keys", async () => {
+  const prefix = `tree-test/retry-${crypto.randomUUID()}/`;
+  let failAt = 3;
+  let puts = 0;
+  const proxy = new Proxy(bucket, {
+    get(target, key) {
+      const value: unknown = Reflect.get(target, key);
+      if (key !== "put")
+        return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      return async (...args: unknown[]) => {
+        puts++;
+        if (puts === failAt) throw new Error("Injected posting upload failure");
+        return (value as (...args: unknown[]) => unknown).apply(target, args);
+      };
+    },
+  });
+  const changes = new Map<string, number | null>(
+    Array.from({ length: 1024 }, (_, index) => [`k${String(index).padStart(4, "0")}`, index]),
+  );
+  await expect(
+    new PostingTree<number>(proxy, prefix).applyBounded(null, changes, { maxPages: 8, maxOps: 40 }),
+  ).rejects.toThrow("Injected posting upload failure");
+  const before = (await listKeys(prefix)).length;
+  expect(before).toBeGreaterThan(0);
+  failAt = Number.POSITIVE_INFINITY;
+  const done = await new PostingTree<number>(proxy, prefix).applyBounded(null, changes, { maxPages: 8, maxOps: 40 });
+  const after = await listKeys(prefix);
+  // 1024 entries are 4 leaves plus one branch. A retry must reuse keys already written.
+  expect(new Set(after).size).toBe(after.length);
+  expect(after.length).toBeLessThanOrEqual(6);
+  expect(after.length).toBeLessThan(before + done.wrote);
+  expect(await new PostingTree<number>(bucket, prefix).get(done.root, "k0001")).toBe(1);
+});
+
+it("checkpoints a term-heavy note under a subrequest cap and does not rewrite it", async () => {
+  const tenantId = `term-heavy-${crypto.randomUUID()}`;
+  const storedPrefix = `search/ja-segmenter-nfkc-v1/${encodeURIComponent(tenantId)}/vault/`;
+  let invocationPuts = 0;
+  const pagePuts = new Map<string, number>();
+  const proxy = new Proxy(bucket, {
+    get(target, key) {
+      const value: unknown = Reflect.get(target, key);
+      if (key !== "put")
+        return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      return async (name: string, ...args: unknown[]) => {
+        invocationPuts++;
+        if (invocationPuts > 20) throw new Error("Too many API requests by single Worker invocation");
+        if (String(name).includes("/pages/")) pagePuts.set(String(name), (pagePuts.get(String(name)) ?? 0) + 1);
+        return (value as (...args: unknown[]) => unknown).apply(target, [name, ...args]);
+      };
+    },
+  });
+  const index = new SegmenterFullTextIndex(proxy, { maxPages: 2, maxOps: 30 });
+  const ref = { tenantId, databaseName: "vault" };
+  const note = {
+    path: "big.md",
+    content: Array.from({ length: 1200 }, (_, index) => `term${String(index).padStart(4, "0")}`).join(" "),
+    contentHash: "heavy",
+    mtime: null,
+  };
+  await index.beginRebuild(ref);
+  let resumed = 0;
+  let done = false;
+  for (let attempt = 0; attempt < 40 && !done; attempt++) {
+    invocationPuts = 0;
+    const writer = await index.openWriter(ref);
+    try {
+      await writer.upsert(note);
+      await writer.close();
+      done = true;
+    } catch (error) {
+      if (!isIndexContinue(error)) throw error;
+      resumed++;
+    }
+  }
+  expect(done).toBe(true);
+  expect(resumed).toBeGreaterThan(0);
+  expect([...pagePuts.values()].every((count) => count === 1)).toBe(true);
+  await index.completeRebuild(ref);
+  expect((await index.search(ref, "term0007", 5)).hits.map((hit) => hit.path)).toEqual(["big.md"]);
+  const before = await listKeys(storedPrefix);
+  invocationPuts = 0;
+  const writer = await index.openWriter(ref);
+  await writer.upsert(note);
+  await writer.close();
+  const after = await listKeys(storedPrefix);
+  expect(after.filter((key) => key.includes("/pages/")).sort()).toEqual(
+    before.filter((key) => key.includes("/pages/")).sort(),
+  );
+}, 30_000);
+
 it("reads only matching shared pages for rare/missing terms as corpus grows", async () => {
   for (const size of [64, 256]) {
     let gets = 0,
