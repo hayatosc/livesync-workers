@@ -1170,6 +1170,51 @@ describe("LiveSync change waiting", () => {
     await expect(response.json()).resolves.toEqual({ error: "bad_request", reason: "Invalid selector." });
     expect(stub.fetch).toHaveBeenCalledTimes(1);
   });
+
+  it("stops a continuous feed once the limit is reached, across later batches", async () => {
+    type Listener = (event: unknown) => void;
+    const listeners = new Map<string, Listener[]>();
+    const fakeSocket = {
+      accept: vi.fn(),
+      close: vi.fn(),
+      addEventListener: (type: string, listener: Listener) => {
+        listeners.set(type, [...(listeners.get(type) ?? []), listener]);
+      },
+    };
+    const limits: Array<string | null> = [];
+    let changesCalls = 0;
+    const stub = {
+      fetch: vi.fn(async (request: Request) => {
+        const url = new URL(request.url);
+        if (url.pathname === "/internal/watch") return { status: 101, webSocket: fakeSocket };
+        changesCalls += 1;
+        limits.push(url.searchParams.get("limit"));
+        if (changesCalls === 1) {
+          setTimeout(() => {
+            for (const listener of listeners.get("message") ?? []) listener({ data: "{}" });
+          }, 20);
+          return Response.json({ results: [{ seq: 1, id: "a" }], last_seq: 1, pending: 1 });
+        }
+        return Response.json({ results: [{ seq: 2, id: "b" }], last_seq: 2, pending: 1 });
+      }),
+    };
+    const { env } = await envWithStub(stub);
+    const response = await handleLiveSyncRequest(
+      new Request("https://kuro.example/livesync/my-vault/_changes?feed=continuous&since=0&limit=2&timeout=20000", {
+        headers: { Authorization: basic("sync-user", "sync-pass") },
+      }),
+      env,
+    );
+    const lines = (await response.text()).trim().split("\n").filter(Boolean);
+    expect(lines.slice(0, 2).map((line) => JSON.parse(line))).toEqual([
+      { seq: 1, id: "a" },
+      { seq: 2, id: "b" },
+    ]);
+    expect(JSON.parse(lines.at(-1)!)).toMatchObject({ last_seq: 2, pending: 1 });
+    expect(changesCalls).toBe(2);
+    expect(limits[1]).toBe("1");
+    expect(fakeSocket.close).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("LiveSync request validation", () => {

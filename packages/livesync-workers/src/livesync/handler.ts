@@ -269,7 +269,7 @@ function stripIdleHeader(response: Response): Response {
   return new Response(response.body, { status: response.status, headers });
 }
 
-type ChangeFeedBatch = { results?: unknown[]; last_seq?: unknown };
+type ChangeFeedBatch = { results?: unknown[]; last_seq?: unknown; pending?: unknown };
 const ALL_DOCS_BATCH_SIZE = 128;
 
 async function proxyAllDocs(
@@ -392,6 +392,10 @@ function continuousChangesProxy(
   const encoder = new TextEncoder();
   const deadline = Date.now() + clampWait(numberParam(options.timeout, MAX_WAIT_MS));
   const heartbeat = clampWait(numberParam(options.heartbeat, 10_000));
+  // Fast Fetch checkpoints on `limit`. Later batches must keep that budget, or one
+  // continuous request walks the whole feed and holds the Worker and the vault DO.
+  let remainingRows = Math.max(1, numberParam(options.limit, Number.POSITIVE_INFINITY));
+  let trailerPending = 0;
   let cursor = options.since === undefined ? "0" : String(options.since);
 
   const stream = new ReadableStream<Uint8Array>({
@@ -403,6 +407,11 @@ function continuousChangesProxy(
             controller.enqueue(encoder.encode(`${JSON.stringify(row)}\n`));
           }
           if (batch.last_seq !== undefined) cursor = String(batch.last_seq);
+          remainingRows -= batch.results?.length ?? 0;
+          if (remainingRows <= 0) {
+            trailerPending = typeof batch.pending === "number" ? batch.pending : 0;
+            break;
+          }
           batch = null;
           const remaining = deadline - Date.now();
           if (remaining <= 0) break;
@@ -411,13 +420,19 @@ function continuousChangesProxy(
             controller.enqueue(encoder.encode("\n"));
             if (Date.now() >= deadline) break;
           }
-          const response = await fetchChanges({ feed: "normal", since: cursor });
+          const response = await fetchChanges({
+            feed: "normal",
+            since: cursor,
+            ...(Number.isFinite(remainingRows) ? { limit: String(remainingRows) } : {}),
+          });
           if (!response.ok) {
             throw new Error(`_changes failed mid-stream: ${response.status}`);
           }
           batch = (await response.json()) as ChangeFeedBatch;
         }
-        controller.enqueue(encoder.encode(`${JSON.stringify({ last_seq: Number(cursor) || cursor, pending: 0 })}\n`));
+        controller.enqueue(
+          encoder.encode(`${JSON.stringify({ last_seq: Number(cursor) || cursor, pending: trailerPending })}\n`),
+        );
         controller.close();
       } catch (error) {
         controller.error(error);

@@ -1,6 +1,6 @@
 // Vault paths and LiveSync note documents.
 import { hashText } from "../search/chunk-md.js";
-import { isHiddenPath, isReservedPath, type VaultPolicy } from "../types.js";
+import { isExternalFilePath, isHiddenPath, isReservedPath, type VaultPolicy } from "../types.js";
 import type { DocBody } from "./rows.js";
 import { WRITE_CHUNK_CODE_UNITS, WRITE_CHUNK_HASH_SALT, WRITE_CHUNK_PREFIX } from "./settings.js";
 
@@ -12,6 +12,7 @@ function isExcludedByFolders(path: string, excludedFolders: string[]): boolean {
 export function isIndexableMarkdownPath(path: string, policy: VaultPolicy): boolean {
   return (
     path.endsWith(".md") &&
+    !isExternalFilePath(path) &&
     !isReservedPath(path, policy.reservedPaths) &&
     !isExcludedByFolders(path, policy.excludedFolders) &&
     // "i:" marks files LiveSync's hidden file sync carries (".obsidian/…").

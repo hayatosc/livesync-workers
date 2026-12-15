@@ -91,6 +91,8 @@ export function htmlPage(title: string, body: string, status = 200, lang = "en")
       status,
       headers: {
         "Content-Type": "text/html; charset=utf-8",
+        // Consent and sign-in pages name the session. Do not let a browser or worker cache them.
+        "Cache-Control": "no-store",
         // Sign-in and consent buttons must not be clickable from inside another site's frame.
         "Content-Security-Policy": "frame-ancestors 'none'",
         "X-Frame-Options": "DENY",
@@ -302,7 +304,7 @@ function consentHandler<Env>(options: VaultOAuthOptions<Env>): ExportedHandler<E
  */
 export function createVaultOAuthProvider<Env>(options: VaultOAuthOptions<Env>) {
   const scopesSupported = options.scopes.map((s) => s.name);
-  return new OAuthProvider({
+  const provider = new OAuthProvider({
     apiRoute: options.apiRoute ?? "/mcp",
     apiHandler: options.apiHandler as never,
     defaultHandler: consentHandler(options) as never,
@@ -317,5 +319,21 @@ export function createVaultOAuthProvider<Env>(options: VaultOAuthOptions<Env>) {
       accessTokenProps: { ...props, scope: requestedScope },
     }),
     resourceMetadata: { resource_name: options.resourceName, scopes_supported: scopesSupported },
+  });
+  return new Proxy(provider, {
+    get(target, prop, receiver) {
+      if (prop !== "fetch") return Reflect.get(target, prop, receiver);
+      return (request: Request, env: Env, ctx: ExecutionContext) => {
+        const url = new URL(request.url);
+        // OAuth resource URLs require HTTPS, except on loopback hosts for local dev.
+        const loopback =
+          url.hostname === "localhost" || url.hostname === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(url.hostname);
+        if (url.protocol === "http:" && !loopback) {
+          url.protocol = "https:";
+          return Response.redirect(url.toString(), 301);
+        }
+        return Reflect.apply(target.fetch, target, [request, env, ctx]);
+      };
+    },
   });
 }

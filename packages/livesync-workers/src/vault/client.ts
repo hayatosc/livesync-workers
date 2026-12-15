@@ -6,7 +6,9 @@ import { vectorSearch, type VectorSearchHit } from "../search/vector-index.js";
 import { defaultFtsCache, ftsSearch, readFtsPhase } from "../search/fts-index.js";
 import { extractSnippet } from "../search/fts/search.js";
 import {
+  isExternalFilePath,
   isReservedPath,
+  READ_NOTES_BATCH_SIZE,
   type DailyNoteSettings,
   type FullTextSearchHit,
   type VaultBindings,
@@ -245,12 +247,14 @@ class VaultClient implements Vault {
     const visible = paths.filter((path) => !this.hidden(path));
     const contents: Record<string, string | null> = {};
     for (const path of paths) contents[path] = null;
-    if (visible.length === 0) return contents;
-    const payload = await this.internal<{ contents: Record<string, string | null> }>({
-      op: "readNotes",
-      paths: visible,
-    });
-    return { ...contents, ...payload.contents };
+    for (let offset = 0; offset < visible.length; offset += READ_NOTES_BATCH_SIZE) {
+      const payload = await this.internal<{ contents: Record<string, string | null> }>({
+        op: "readNotes",
+        paths: visible.slice(offset, offset + READ_NOTES_BATCH_SIZE),
+      });
+      Object.assign(contents, payload.contents);
+    }
+    return contents;
   }
 
   async writeNote(path: string, content: string, expectedBaseHash: string): Promise<WriteVaultNoteResult> {
@@ -315,7 +319,7 @@ class VaultClient implements Vault {
       const shared = this.bindings.fullText.searchWithOptions;
       const result = shared
         ? await shared.call(this.bindings.fullText, this.ref, query, limit, {
-            acceptPath: (path) => !this.hidden(path) && inFolder(path),
+            acceptPath: (path) => !isExternalFilePath(path) && !this.hidden(path) && inFolder(path),
             validate: async (candidates) =>
               Promise.all(
                 candidates.map(async ({ path, hash }) => {
@@ -329,7 +333,9 @@ class VaultClient implements Vault {
             query,
             folder || this.bindings.fullText.sourceHashes ? Number.MAX_SAFE_INTEGER : limit,
           );
-      const candidates = result.hits.filter((hit) => !this.hidden(hit.path) && inFolder(hit.path));
+      const candidates = result.hits.filter(
+        (hit) => !isExternalFilePath(hit.path) && !this.hidden(hit.path) && inFolder(hit.path),
+      );
       const hits: FullTextSearchHit[] = [];
       for (const hit of candidates) {
         if (hits.length >= limit) break;
